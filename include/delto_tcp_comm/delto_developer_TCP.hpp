@@ -42,7 +42,7 @@ namespace DeltoTCP {
 // ============================================================================
 enum class ModelType : uint16_t {
   DG1F      = 0x1F02,   // DG-1F
-  DG2F      = 0x2F03,   // DG-2F
+  DG2F      = 0x2F02,   // DG-2F-M
   DG3F_B    = 0x3F01,   // DG-3F B (구형, 5바이트/모터)
   DG3F_M    = 0x3F02,   // DG-3F M (신형, 8바이트/모터)
   DG4F      = 0x4F02,   // DG-4F
@@ -135,7 +135,7 @@ class Communication {
   bool fingertip_sensor_;
   bool io_;
   SensorType sensor_type_;
-  uint8_t finger_sensor_mask_;
+  uint8_t finger_sensor_mask_;  // bit i = finger i+1 has a sensor
 
   // Network (POSIX socket)
   int sockfd_;
@@ -145,7 +145,7 @@ class Communication {
   const int motor_count_;
   const int byte_per_motor_;
   const int finger_count_;
-  int16_t expected_response_length_;
+  int expected_response_length_;  // int, not int16_t: must not wrap negative
 
   // Protocol constants
   static constexpr uint8_t GET_DATA_CMD = 0x01;
@@ -175,10 +175,11 @@ class Communication {
   int GetBytePerMotor(uint16_t model);
   int GetFingerCount(uint16_t model);
   int GetSensorBytesPerFinger() const;
-  int16_t CalculateExpectedResponseLength();
-  bool SendAll(const uint8_t* data, std::size_t len);
+  int CalculateExpectedResponseLength();
+  bool SendAll(const uint8_t* data, std::size_t len, int timeout_ms = 500);
   bool RecvAll(uint8_t* data, std::size_t len, int timeout_ms = 500);
   bool ReadFullPacket(std::vector<uint8_t>& buffer);
+  void DrainSocket();  // drop stale bytes so a late reply is not mis-read
   int16_t CombineMsg(uint8_t data1, uint8_t data2);
   int8_t ConvertByte(uint8_t byte);
   bool IsNewModel() const;

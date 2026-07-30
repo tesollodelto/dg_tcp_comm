@@ -34,6 +34,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <poll.h>
+#include <fcntl.h>
 #include <cerrno>
 #include <cstring>
 #include <chrono>
@@ -126,8 +127,8 @@ int Communication::GetSensorFingerCount() const {
   return finger_count_;
 }
 
-int16_t Communication::CalculateExpectedResponseLength() {
-  int16_t length = HEADER_SIZE + motor_count_ * byte_per_motor_;
+int Communication::CalculateExpectedResponseLength() {
+  int length = static_cast<int>(HEADER_SIZE) + motor_count_ * byte_per_motor_;
 
   if (SupportsExtendedFeatures()) {
     if (fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
@@ -157,17 +158,85 @@ int8_t Communication::ConvertByte(uint8_t byte) {
 // Low-level I/O
 // ============================================================================
 
-bool Communication::SendAll(const uint8_t* data, std::size_t len) {
+bool Communication::SendAll(const uint8_t* data, std::size_t len,
+                            int timeout_ms) {
+  if (sockfd_ < 0) {
+    return false;
+  }
+
   std::size_t sent = 0;
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(timeout_ms);
+
   while (sent < len) {
+    // Bounded wait for writability so a full send buffer cannot block forever.
+    int remaining_ms = static_cast<int>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count());
+    if (remaining_ms <= 0) {
+      std::cerr << "Send timeout: sent " << sent << "/" << len << " bytes"
+                << std::endl;
+      return false;
+    }
+
+    struct pollfd pfd;
+    pfd.fd = sockfd_;
+    pfd.events = POLLOUT;
+
+    int ret = ::poll(&pfd, 1, remaining_ms);
+    if (ret < 0) {
+      if (errno == EINTR) continue;
+      std::cerr << "Send poll error: " << std::strerror(errno) << std::endl;
+      return false;
+    }
+    if (ret == 0) {
+      std::cerr << "Send timeout: sent " << sent << "/" << len << " bytes"
+                << std::endl;
+      return false;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      std::cerr << "Socket error during send poll" << std::endl;
+      return false;
+    }
+
     ssize_t n = ::send(sockfd_, data + sent, len - sent, MSG_NOSIGNAL);
-    if (n <= 0) {
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       std::cerr << "Send error: " << std::strerror(errno) << std::endl;
+      return false;
+    }
+    if (n == 0) {
+      std::cerr << "Send error: connection closed" << std::endl;
       return false;
     }
     sent += static_cast<std::size_t>(n);
   }
   return true;
+}
+
+void Communication::DrainSocket() {
+  if (sockfd_ < 0) {
+    return;
+  }
+
+  uint8_t scratch[256];
+  std::size_t dropped = 0;
+  while (true) {
+    ssize_t n = ::recv(sockfd_, scratch, sizeof(scratch), MSG_DONTWAIT);
+    if (n <= 0) {
+      break;  // EAGAIN (empty), EOF, or error -- nothing more to discard
+    }
+    dropped += static_cast<std::size_t>(n);
+    if (dropped > 64 * 1024) {
+      break;  // pathological flood: stop draining rather than spin
+    }
+  }
+
+  if (dropped > 0) {
+    std::cerr << "Dropped " << dropped
+              << " stale bytes before request (stream was desynced)"
+              << std::endl;
+  }
 }
 
 bool Communication::RecvAll(uint8_t* data, std::size_t len, int timeout_ms) {
@@ -243,7 +312,7 @@ std::string Communication::ModelToString(uint16_t model) {
     case static_cast<uint16_t>(ModelType::DG1F):
       return "DG1F (0x1F02)";
     case static_cast<uint16_t>(ModelType::DG2F):
-      return "DG2F (0x2F03)";
+      return "DG2F-M (0x2F02)";
     case static_cast<uint16_t>(ModelType::DG3F_B):
       return "DG3F-B (0x3F01)";
     case static_cast<uint16_t>(ModelType::DG3F_M):
@@ -298,13 +367,67 @@ void Communication::Connect() {
     throw std::runtime_error("Invalid IP address: " + ip_);
   }
 
-  if (::connect(sockfd_, reinterpret_cast<struct sockaddr*>(&addr),
-                sizeof(addr)) < 0) {
-    ::close(sockfd_);
-    sockfd_ = -1;
-    throw std::runtime_error("Connection failed to " + ip_ + ":" +
-                             std::to_string(port_) + ": " +
-                             std::strerror(errno));
+  // Non-blocking connect with an explicit timeout: a blocking ::connect() to an
+  // unreachable host sits in the kernel SYN retry for ~2 minutes.
+  {
+    constexpr int CONNECT_TIMEOUT_MS = 3000;
+
+    int flags = ::fcntl(sockfd_, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(sockfd_, F_SETFL, flags | O_NONBLOCK) < 0) {
+      ::close(sockfd_);
+      sockfd_ = -1;
+      throw std::runtime_error("Failed to set socket non-blocking: " +
+                               std::string(std::strerror(errno)));
+    }
+
+    int rc = ::connect(sockfd_, reinterpret_cast<struct sockaddr*>(&addr),
+                       sizeof(addr));
+    if (rc < 0 && errno != EINPROGRESS) {
+      int saved = errno;
+      ::close(sockfd_);
+      sockfd_ = -1;
+      throw std::runtime_error("Connection failed to " + ip_ + ":" +
+                               std::to_string(port_) + ": " +
+                               std::strerror(saved));
+    }
+
+    if (rc < 0) {
+      struct pollfd pfd;
+      pfd.fd = sockfd_;
+      pfd.events = POLLOUT;
+
+      int pret = ::poll(&pfd, 1, CONNECT_TIMEOUT_MS);
+      if (pret <= 0) {
+        ::close(sockfd_);
+        sockfd_ = -1;
+        throw std::runtime_error(
+            "Connection to " + ip_ + ":" + std::to_string(port_) +
+            (pret == 0 ? " timed out after " +
+                             std::to_string(CONNECT_TIMEOUT_MS) + " ms"
+                       : std::string(" failed in poll: ") +
+                             std::strerror(errno)));
+      }
+
+      int soerr = 0;
+      socklen_t soerr_len = sizeof(soerr);
+      if (::getsockopt(sockfd_, SOL_SOCKET, SO_ERROR, &soerr, &soerr_len) < 0 ||
+          soerr != 0) {
+        int saved = (soerr != 0) ? soerr : errno;
+        ::close(sockfd_);
+        sockfd_ = -1;
+        throw std::runtime_error("Connection failed to " + ip_ + ":" +
+                                 std::to_string(port_) + ": " +
+                                 std::strerror(saved));
+      }
+    }
+
+    // Back to blocking mode; SendAll/RecvAll poll for readiness themselves.
+    if (::fcntl(sockfd_, F_SETFL, flags) < 0) {
+      ::close(sockfd_);
+      sockfd_ = -1;
+      throw std::runtime_error("Failed to restore socket flags: " +
+                               std::string(std::strerror(errno)));
+    }
   }
 
   // TCP keepalive for cable-disconnect detection
@@ -337,7 +460,21 @@ void Communication::Connect() {
     }
 
     uint16_t resp_length = (static_cast<uint16_t>(len_buf[0]) << 8) | len_buf[1];
-    uint16_t remaining = resp_length - 2;
+
+    // Validate before subtracting: length 0 would underflow to 65534, and
+    // any length below 7 leaves the model/firmware reads below out of bounds.
+    constexpr uint16_t MIN_VERSION_RESP_LENGTH = 7;
+    constexpr uint16_t MAX_VERSION_RESP_LENGTH = 64;
+    if (resp_length < MIN_VERSION_RESP_LENGTH ||
+        resp_length > MAX_VERSION_RESP_LENGTH) {
+      Disconnect();
+      throw std::runtime_error(
+          "Invalid device info length: " + std::to_string(resp_length) +
+          " (expected " + std::to_string(MIN_VERSION_RESP_LENGTH) + ".." +
+          std::to_string(MAX_VERSION_RESP_LENGTH) + ")");
+    }
+
+    uint16_t remaining = static_cast<uint16_t>(resp_length - 2);
 
     std::vector<uint8_t> payload(remaining);
     if (!RecvAll(payload.data(), remaining, 3000)) {
@@ -389,6 +526,23 @@ void Communication::Connect() {
       std::cerr << "  Got:      " << ModelToString(actual_model_) << std::endl;
       std::cerr << "  Please check your URDF/xacro configuration." << std::endl;
       std::cerr << "========================================" << std::endl;
+
+      // A mismatch that changes the actuator count mis-frames every response,
+      // so fail at connect time instead of flapping at runtime.
+      const int actual_motor_count = GetMotorCount(actual_model_);
+      const int actual_byte_per_motor = GetBytePerMotor(actual_model_);
+      if (actual_motor_count != motor_count_ ||
+          actual_byte_per_motor != byte_per_motor_) {
+        Disconnect();
+        throw std::runtime_error(
+            "Model mismatch changes the frame layout: configured " +
+            ModelToString(model_) + " (" + std::to_string(motor_count_) +
+            " motors x " + std::to_string(byte_per_motor_) +
+            " B) vs device " + ModelToString(actual_model_) + " (" +
+            std::to_string(actual_motor_count) + " motors x " +
+            std::to_string(actual_byte_per_motor) +
+            " B). Fix delto_model in the URDF/xacro.");
+      }
     } else {
       std::cout << "  Status:           OK (Model matched)" << std::endl;
     }
@@ -414,7 +568,14 @@ void Communication::Disconnect() {
 // ============================================================================
 
 bool Communication::ReadFullPacket(std::vector<uint8_t>& buffer) {
-  buffer.resize(expected_response_length_);
+  // RecvAll(ptr, 0) trivially succeeds, which would leave the header reads in
+  // GetData() out of bounds on an empty buffer.
+  if (expected_response_length_ <= static_cast<int>(HEADER_SIZE)) {
+    std::cerr << "Invalid expected response length: "
+              << expected_response_length_ << std::endl;
+    return false;
+  }
+  buffer.resize(static_cast<std::size_t>(expected_response_length_));
   return RecvAll(buffer.data(),
                  static_cast<std::size_t>(expected_response_length_), 500);
 }
@@ -447,6 +608,10 @@ DeltoReceivedData Communication::GetData() {
     }
   }
 
+  // No transaction id in this protocol: anything already queued is a stale
+  // reply, and reading it would shift every field by a whole frame.
+  DrainSocket();
+
   // Send request
   if (!SendAll(request.data(), request.size())) {
     throw std::runtime_error("Failed to send GetData request");
@@ -458,13 +623,22 @@ DeltoReceivedData Communication::GetData() {
     throw std::runtime_error("Failed to read full packet from gripper");
   }
 
-  // Validate response
-  [[maybe_unused]] uint16_t length = CombineMsg(response[0], response[1]);
-  uint8_t cmd = response[2];
+  // Check the device's declared length, not response.size() -- ReadFullPacket
+  // just resized that to expected_response_length_, so it always matches.
+  const int declared_length = CombineMsg(response[0], response[1]);
+  const uint8_t cmd = response[2];
 
-  if (cmd != GET_DATA_CMD ||
-      static_cast<int>(response.size()) != expected_response_length_) {
-    throw std::runtime_error("Invalid response: CMD or LENGTH mismatch");
+  if (cmd != GET_DATA_CMD) {
+    throw std::runtime_error(
+        "Invalid response: CMD 0x" + std::to_string(static_cast<int>(cmd)) +
+        " (expected 0x01)");
+  }
+  if (declared_length != expected_response_length_) {
+    throw std::runtime_error(
+        "Invalid response: device declared length " +
+        std::to_string(declared_length) + " but driver framed for " +
+        std::to_string(expected_response_length_) +
+        " (model/sensor configuration mismatch)");
   }
 
   // Parse motor data
@@ -481,13 +655,14 @@ DeltoReceivedData Communication::GetData() {
     size_t base = HEADER_SIZE + i * byte_per_motor_;
     [[maybe_unused]] uint8_t motor_id = response[base];
 
-    uint8_t posL = response[base + 1];
-    uint8_t posH = response[base + 2];
-    uint8_t curL = response[base + 3];
-    uint8_t curH = response[base + 4];
+    // Big-endian on the wire: first byte of each field is the HIGH byte.
+    uint8_t pos_hi = response[base + 1];
+    uint8_t pos_lo = response[base + 2];
+    uint8_t cur_hi = response[base + 3];
+    uint8_t cur_lo = response[base + 4];
 
-    int16_t raw_position = CombineMsg(posL, posH);
-    int16_t raw_current = CombineMsg(curL, curH);
+    int16_t raw_position = CombineMsg(pos_hi, pos_lo);
+    int16_t raw_current = CombineMsg(cur_hi, cur_lo);
 
     if(actual_model_ == static_cast<uint16_t>(ModelType::DG5F_L_S) 
     || actual_model_ == static_cast<uint16_t>(ModelType::DG5F_R_S)
@@ -502,9 +677,9 @@ DeltoReceivedData Communication::GetData() {
     received_data.current[i] = raw_current * CURRENT_SCALE;
 
     if (IsNewModel()) {
-      uint8_t tempL = response[base + 5];
-      uint8_t tempH = response[base + 6];
-      int16_t raw_temperature = CombineMsg(tempL, tempH);
+      uint8_t temp_hi = response[base + 5];
+      uint8_t temp_lo = response[base + 6];
+      int16_t raw_temperature = CombineMsg(temp_hi, temp_lo);
       received_data.temperature[i] = raw_temperature * 0.1;
 
       int8_t raw_vel = ConvertByte(response[base + 7]);
@@ -583,6 +758,15 @@ DeltoReceivedData Communication::GetData() {
 }
 
 void Communication::SendDuty(std::vector<int>& duty) {
+  // Never read past the end of the caller's vector: that would send
+  // uninitialised heap to the motors as a duty command.
+  if (duty.size() < static_cast<std::size_t>(motor_count_)) {
+    throw std::runtime_error(
+        "SendDuty: duty vector has " + std::to_string(duty.size()) +
+        " entries but this model has " + std::to_string(motor_count_) +
+        " motors");
+  }
+
   uint16_t total_packet_size = 3 + motor_count_ * 3;
   std::vector<uint8_t> tcp_data_send(total_packet_size);
 
