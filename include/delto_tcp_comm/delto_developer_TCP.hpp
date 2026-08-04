@@ -154,8 +154,11 @@ class Communication {
   static constexpr uint8_t GET_VERSION_CMD = 0x08;
   static constexpr uint8_t SET_FT_SENSOR_OFFSET_CMD = 0x0B;
 
-  // length (2 bytes) + command (1 byte) + payload (variable) 
+  // length (2 bytes) + command (1 byte) + payload (variable)
   static constexpr std::size_t HEADER_SIZE = 3;
+
+  // Sanity cap for the device-declared response length
+  static constexpr std::size_t MAX_RESPONSE_LENGTH = 1024;
 
   // 0.1 deg to radian: 0.1 * (pi/180) = pi/1800
   // S Model 0.01 deg to radian 0.01 * (pi/180) = pi/18000

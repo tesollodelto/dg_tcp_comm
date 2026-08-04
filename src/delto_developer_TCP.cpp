@@ -575,9 +575,28 @@ bool Communication::ReadFullPacket(std::vector<uint8_t>& buffer) {
               << expected_response_length_ << std::endl;
     return false;
   }
-  buffer.resize(static_cast<std::size_t>(expected_response_length_));
-  return RecvAll(buffer.data(),
-                 static_cast<std::size_t>(expected_response_length_), 500);
+  // Frame by the device-declared length: firmware >= 3.0 appends an error
+  // code section after the requested data, so the response can be longer
+  // than the minimum computed from the model/sensor configuration.
+  uint8_t len_buf[2];
+  if (!RecvAll(len_buf, 2, 500)) {
+    return false;
+  }
+
+  const int declared_length = (static_cast<int>(len_buf[0]) << 8) | len_buf[1];
+  if (declared_length < expected_response_length_ ||
+      declared_length > static_cast<int>(MAX_RESPONSE_LENGTH)) {
+    std::cerr << "Invalid response length: device declared " << declared_length
+              << " but driver expects at least " << expected_response_length_
+              << " (model/sensor configuration mismatch)" << std::endl;
+    return false;
+  }
+
+  buffer.resize(static_cast<std::size_t>(declared_length));
+  buffer[0] = len_buf[0];
+  buffer[1] = len_buf[1];
+  return RecvAll(buffer.data() + 2,
+                 static_cast<std::size_t>(declared_length) - 2, 500);
 }
 
 DeltoReceivedData Communication::GetData() {
@@ -604,6 +623,10 @@ DeltoReceivedData Communication::GetData() {
       if (io_) {
         request.push_back(static_cast<uint8_t>(DataCode::GPIO));
       }
+      // Firmware >= 3.0 reports a trailing error code
+      if (firmware_version_.size() >= 2 && firmware_version_[0] >= 3) {
+        request.push_back(static_cast<uint8_t>(DataCode::MODULE_ERROR));
+      }
       request[1] = static_cast<uint8_t>(request.size());
     }
   }
@@ -623,22 +646,14 @@ DeltoReceivedData Communication::GetData() {
     throw std::runtime_error("Failed to read full packet from gripper");
   }
 
-  // Check the device's declared length, not response.size() -- ReadFullPacket
-  // just resized that to expected_response_length_, so it always matches.
-  const int declared_length = CombineMsg(response[0], response[1]);
+  // ReadFullPacket framed the buffer by the device-declared length and
+  // already rejected anything below the configured minimum.
   const uint8_t cmd = response[2];
 
   if (cmd != GET_DATA_CMD) {
     throw std::runtime_error(
         "Invalid response: CMD 0x" + std::to_string(static_cast<int>(cmd)) +
         " (expected 0x01)");
-  }
-  if (declared_length != expected_response_length_) {
-    throw std::runtime_error(
-        "Invalid response: device declared length " +
-        std::to_string(declared_length) + " but driver framed for " +
-        std::to_string(expected_response_length_) +
-        " (model/sensor configuration mismatch)");
   }
 
   // Parse motor data
@@ -751,6 +766,29 @@ DeltoReceivedData Communication::GetData() {
     received_data.gpio.resize(4);
     for (int i = 0; i < 4; i++) {
       received_data.gpio[i] = (response[gpio_base + i] != 0);
+    }
+  }
+
+  // Parse error code (firmware >= 3.0, requested via MODULE_ERROR): a 2-byte
+  // big-endian decimal appended after all requested sections.
+  // 400 + error number; 0 = OK.
+  if (SupportsExtendedFeatures() && firmware_version_.size() >= 2 &&
+      firmware_version_[0] >= 3) {
+    size_t error_base = HEADER_SIZE + motor_count_ * byte_per_motor_;
+    if (fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
+      error_base += GetSensorBytesPerFinger() * GetSensorFingerCount();
+    }
+    if (io_) {
+      error_base += GPIO_SIZE;
+    }
+
+    if (response.size() >= error_base + 2) {
+      const uint16_t error_code =
+          (static_cast<uint16_t>(response[error_base]) << 8) |
+          response[error_base + 1];
+      if (error_code != 0) {
+        std::cerr << "[Error] error code : " << error_code << std::endl;
+      }
     }
   }
 
