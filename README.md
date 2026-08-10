@@ -5,7 +5,7 @@
 ![ROS 2 Jazzy](https://img.shields.io/badge/ROS_2-Jazzy-blue?logo=ros)
 ![ROS 2 Lyrical](https://img.shields.io/badge/ROS_2-Lyrical-orange?logo=ros)
 
-A unified TCP communication library for DELTO grippers (DG-3F, DG-4F, DG-5F).
+A unified TCP communication library for DELTO grippers (DG-3F, DG-4F, DG-5F, DG-5F-S).
 
 ## Supported Models
 
