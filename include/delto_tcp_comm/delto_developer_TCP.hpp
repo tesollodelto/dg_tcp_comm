@@ -55,6 +55,17 @@ enum class ModelType : uint16_t {
   DG5F_R_S15 = 0x5F44,  // DG-5F RIGHT S15
 };
 
+// Firmware >= 4.0 uses 0.01 degree/count on all models.
+// Preserve the existing 0.01 degree/count behavior for older S/S15 models.
+inline double PositionRadiansPerCount(uint16_t model, uint8_t firmware_major) {
+  const bool fine = firmware_major >= 4 ||
+    model == static_cast<uint16_t>(ModelType::DG5F_L_S) ||
+    model == static_cast<uint16_t>(ModelType::DG5F_R_S) ||
+    model == static_cast<uint16_t>(ModelType::DG5F_L_S15) ||
+    model == static_cast<uint16_t>(ModelType::DG5F_R_S15);
+  return M_PI / (fine ? 18000.0 : 1800.0);
+}
+
 enum class DataCode: uint8_t {
   JOINT      = 0x01,
   CURRENT    = 0x02,
@@ -85,6 +96,10 @@ struct DeltoReceivedData {
   std::vector<double> velocity;          // rad/s
   std::vector<bool> gpio;                // GPIO states (4 elements)
   std::vector<double> fingertip_sensor;  // F/T sensor data (N fingers × 6 axes)
+  // 6-axis F/T models with the extended fingertip section: per finger an
+  // extra int16 x,y,z (raw units) trailing the F/T block. Empty unless
+  // SetFingertipTrailer() enabled it.
+  std::vector<double> fingertip_position;  // N fingers × 3
   std::vector<std::vector<uint8_t>> tactile_m;   // Tactile M: per finger, 3x5=15 bytes (uint8)
   std::vector<std::vector<uint16_t>> tactile_s;  // Tactile S: per finger, 3x6=18 values (uint16)
 };
@@ -123,6 +138,14 @@ class Communication {
 
   // Sensor info
   SensorType GetSensorType() const { return sensor_type_; }
+  // Some 6-axis F/T firmware appends 3 x int16 (x,y,z) per finger to the
+  // FINGERTIP_SENSOR (0x05) section: section = 12 B x fingers + 6 B x
+  // fingers. Enable BEFORE Connect() so the expected length includes it;
+  // otherwise the GPIO/error offsets are off by that trailer.
+  void SetFingertipTrailer(bool enabled) { ft_trailer_ = enabled; }
+  int GetFingertipTrailerBytes() const {
+    return (ft_trailer_ && sensor_type_ != SensorType::NONE) ? 6 * finger_count_ : 0;
+  }
   uint8_t GetFingerSensorMask() const { return finger_sensor_mask_; }
   int GetSensorFingerCount() const;
 
@@ -134,6 +157,7 @@ class Communication {
   uint16_t actual_model_;
   bool fingertip_sensor_;
   bool io_;
+  bool ft_trailer_ = false;
   SensorType sensor_type_;
   uint8_t finger_sensor_mask_;  // bit i = finger i+1 has a sensor
 

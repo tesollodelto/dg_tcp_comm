@@ -134,6 +134,7 @@ int Communication::CalculateExpectedResponseLength() {
     if (fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
       int sensor_fingers = GetSensorFingerCount();
       length += GetSensorBytesPerFinger() * sensor_fingers;
+      length += GetFingertipTrailerBytes();
     }
     if (io_) {
       length += GPIO_SIZE;
@@ -464,7 +465,9 @@ void Communication::Connect() {
     // Validate before subtracting: length 0 would underflow to 65534, and
     // any length below 7 leaves the model/firmware reads below out of bounds.
     constexpr uint16_t MIN_VERSION_RESP_LENGTH = 7;
-    constexpr uint16_t MAX_VERSION_RESP_LENGTH = 64;
+    // Firmware 4 returns 136 bytes, including extended device metadata.
+    // Consume the entire declared frame so none leaks into the first data reply.
+    constexpr uint16_t MAX_VERSION_RESP_LENGTH = MAX_RESPONSE_LENGTH;
     if (resp_length < MIN_VERSION_RESP_LENGTH ||
         resp_length > MAX_VERSION_RESP_LENGTH) {
       Disconnect();
@@ -482,6 +485,11 @@ void Communication::Connect() {
       throw std::runtime_error("Failed to read device info payload");
     }
 
+    if (payload[0] != GET_VERSION_CMD) {
+      Disconnect();
+      throw std::runtime_error("Unexpected command in device info response: " +
+                               std::to_string(payload[0]));
+    }
     actual_model_ = CombineMsg(payload[1], payload[2]);
     firmware_version_ = {payload[3], payload[4]};
 
@@ -679,16 +687,9 @@ DeltoReceivedData Communication::GetData() {
     int16_t raw_position = CombineMsg(pos_hi, pos_lo);
     int16_t raw_current = CombineMsg(cur_hi, cur_lo);
 
-    if(actual_model_ == static_cast<uint16_t>(ModelType::DG5F_L_S) 
-    || actual_model_ == static_cast<uint16_t>(ModelType::DG5F_R_S)
-    || actual_model_ == static_cast<uint16_t>(ModelType::DG5F_L_S15)
-    || actual_model_ == static_cast<uint16_t>(ModelType::DG5F_R_S15))
-  {
-    received_data.joint[i] = raw_position * POSITION_SCALE_S;
-  } else {
-    received_data.joint[i] = raw_position * POSITION_SCALE;
-  }
-  
+    const auto firmware_major = firmware_version_.empty() ? 0 : firmware_version_[0];
+    received_data.joint[i] = raw_position * PositionRadiansPerCount(actual_model_, firmware_major);
+
     received_data.current[i] = raw_current * CURRENT_SCALE;
 
     if (IsNewModel()) {
@@ -723,6 +724,19 @@ DeltoReceivedData Communication::GetData() {
               received_data.fingertip_sensor[finger * 6 + axis] = raw_value * 0.1;
             } else {
               received_data.fingertip_sensor[finger * 6 + axis] = raw_value * 0.001;
+            }
+          }
+        }
+        // Extended section: int16 x,y,z per finger after the F/T block.
+        if (GetFingertipTrailerBytes() > 0) {
+          const size_t trailer_base =
+              sensor_base + static_cast<size_t>(bytes_per_finger) * finger_count_;
+          received_data.fingertip_position.resize(finger_count_ * 3);
+          for (int finger = 0; finger < finger_count_; finger++) {
+            for (int axis = 0; axis < 3; axis++) {
+              size_t offset = trailer_base + finger * 6 + axis * 2;
+              int16_t raw_value = CombineMsg(response[offset], response[offset + 1]);
+              received_data.fingertip_position[finger * 3 + axis] = raw_value;
             }
           }
         }
@@ -761,6 +775,7 @@ DeltoReceivedData Communication::GetData() {
     size_t gpio_base = HEADER_SIZE + motor_count_ * byte_per_motor_;
     if (fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
       gpio_base += GetSensorBytesPerFinger() * GetSensorFingerCount();
+      gpio_base += GetFingertipTrailerBytes();
     }
 
     received_data.gpio.resize(4);
@@ -777,6 +792,7 @@ DeltoReceivedData Communication::GetData() {
     size_t error_base = HEADER_SIZE + motor_count_ * byte_per_motor_;
     if (fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
       error_base += GetSensorBytesPerFinger() * GetSensorFingerCount();
+      error_base += GetFingertipTrailerBytes();
     }
     if (io_) {
       error_base += GPIO_SIZE;
