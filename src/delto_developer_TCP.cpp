@@ -707,8 +707,7 @@ DeltoReceivedData Communication::GetData() {
     int16_t raw_position = CombineMsg(pos_hi, pos_lo);
     int16_t raw_current = CombineMsg(cur_hi, cur_lo);
 
-    const auto firmware_major = firmware_version_.empty() ? 0 : firmware_version_[0];
-    received_data.joint[i] = raw_position * PositionRadiansPerCount(actual_model_, firmware_major);
+    received_data.joint[i] = raw_position * PositionRadiansPerCount(actual_model_);
 
     received_data.current[i] = raw_current * CURRENT_SCALE;
 

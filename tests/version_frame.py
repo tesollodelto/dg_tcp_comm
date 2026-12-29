@@ -23,7 +23,7 @@ for size,cmd,success in [(7,8,True),(9,8,True),(136,8,True),(0,8,False),(1025,8,
                     if success:
                         for _ in range(2):
                             n=int.from_bytes(recv(2),'big');assert recv(n-2)==bytes.fromhex('01 01 02 03 04 07')
-                            body=b''.join(bytes([i+1])+int(6000).to_bytes(2,'big',signed=True)+bytes(5) for i in range(12))+bytes(20)
+                            body=b''.join(bytes([i+1])+int(600).to_bytes(2,'big',signed=True)+bytes(5) for i in range(12))+bytes(20)
                             response=(len(body)+3).to_bytes(2,'big')+bytes([1])+body
                             client.sendall(response)
             except Exception as e:errors.append(e)

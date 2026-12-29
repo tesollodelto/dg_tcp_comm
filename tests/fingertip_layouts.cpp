@@ -165,11 +165,11 @@ int word(int finger, int i) {
   return static_cast<int16_t>(byte(finger, 2 * i) << 8 | byte(finger, 2 * i + 1));
 }
 
-void checkMotorsAndTail(const DeltoTCP::DeltoReceivedData& d, int motors, double degrees_per_count,
-                        int error, const std::string& what) {
+void checkMotorsAndTail(const DeltoTCP::DeltoReceivedData& d, int motors, int error,
+                        const std::string& what) {
   check(static_cast<int>(d.joint.size()) == motors, what + ": motor count");
   for (int k = 0; k < motors; k++) {
-    check(near(d.joint[k], (k + 1) * degrees_per_count * M_PI / 180), what + ": position");
+    check(near(d.joint[k], (k + 1) * 0.1 * M_PI / 180), what + ": position");
     check(near(d.current[k], 7) && near(d.temperature[k], 30), what + ": current, temperature");
     check(near(d.velocity[k], -M_PI / 30), what + ": velocity");
   }
@@ -244,7 +244,7 @@ void firmware4() {
         DeltoTCP::Communication client("127.0.0.1", gripper.port, 0x5F12, true, io);
         client.Connect();
         const auto d = client.GetData();
-        checkMotorsAndTail(d, 20, 0.01, 412, what);
+        checkMotorsAndTail(d, 20, 412, what);
         checkSensors(d, sensor, 5, what);
         if (contacts) {
           checkContacts(d, 5, what);
@@ -267,7 +267,7 @@ void unexpectedSections() {
       DeltoTCP::Communication client("127.0.0.1", gripper.port, 0x3F02, sensor, true);
       client.Connect();
       const auto d = client.GetData();
-      checkMotorsAndTail(d, 12, 0.01, 405, what);
+      checkMotorsAndTail(d, 12, 405, what);
       check(d.fingertip_sensor.empty() && d.fingertip_position.empty(), what);
     }
   }
@@ -282,7 +282,7 @@ void firmware3() {
     client.SetFingertipTrailer(trailer);
     client.Connect();
     const auto d = client.GetData();
-    checkMotorsAndTail(d, 12, 0.1, 405, what);
+    checkMotorsAndTail(d, 12, 405, what);
     checkSensors(d, SensorType::FT_6AXIS, 3, what);
     if (trailer) checkContacts(d, 3, what);
     client.SetContactMode(true);  // not a firmware 3 command: must not be sent

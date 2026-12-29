@@ -55,10 +55,10 @@ enum class ModelType : uint16_t {
   DG5F_R_S15 = 0x5F44,  // DG-5F RIGHT S15
 };
 
-// Firmware >= 4.0 uses 0.01 degree/count on all models.
-// Preserve the existing 0.01 degree/count behavior for older S/S15 models.
-inline double PositionRadiansPerCount(uint16_t model, uint8_t firmware_major) {
-  const bool fine = firmware_major >= 4 ||
+// Unit of the joint positions, the same as in DGSDK 3.0.0: 0.01 degree/count on
+// the S and S15 models, 0.1 degree/count on all others, with every firmware.
+inline double PositionRadiansPerCount(uint16_t model) {
+  const bool fine =
     model == static_cast<uint16_t>(ModelType::DG5F_L_S) ||
     model == static_cast<uint16_t>(ModelType::DG5F_R_S) ||
     model == static_cast<uint16_t>(ModelType::DG5F_L_S15) ||

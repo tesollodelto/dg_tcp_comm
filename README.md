@@ -41,7 +41,8 @@ All fingers must carry the same sensor type.
 
 ## Firmware 4
 
-- Positions are 0.01° per count on every model.
+- Positions keep their units: 0.1° per count, 0.01° on the S models. DGSDK 3.0.0
+  reads them the same way.
 - The version reply is longer (136 bytes). The table of module versions in it is
   read and ignored.
 - With the 6-axis sensors, the contact points of all fingers (6 bytes each) follow
@@ -108,7 +109,7 @@ target_link_libraries(your_target
 | Offset | Size | Description |
 |--------|------|-------------|
 | 0 | 1 | Motor ID |
-| 1-2 | 2 | Position (0.1°; 0.01° on S models and on firmware ≥ 4) |
+| 1-2 | 2 | Position (0.1°; 0.01° on S models) |
 | 3-4 | 2 | Current (mA) |
 | 5-6 | 2 | Temperature (0.1°C) |
 | 7 | 1 | Velocity (1 RPM) |
