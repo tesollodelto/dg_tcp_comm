@@ -31,8 +31,27 @@ The sensor type is auto-detected from firmware via `GET_VERSION`:
 | `FT_6AXIS` | 0x01 | 6-axis force/torque | 12 bytes |
 | `FT_3AXIS` | 0x02 | 3-axis force/torque | 12 bytes |
 | `TACTILE_M` | 0x03 | Tactile matrix 3x5 | 15 bytes (uint8) |
-| `FT_4AXIS` | 0x04 | 4-axis force/torque | 12 bytes |
+| `FT_4AXIS` / `FT_6AXIS_S` | 0x04 | 4-axis force/torque; on firmware 4 the 6-axis sensor of the S models | 12 bytes |
 | `TACTILE_S` | 0x05 | Tactile matrix 3x6 | 36 bytes (uint16) |
+| `TACTILE_M_HIGH` | 0x06 | Tactile matrix 8x12, 12 bit | 192 bytes (uint16) |
+| `TACTILE_M_3D` | 0x07 | Total force and 52 cells, x/y/z each | 159 bytes |
+| `TACTILE_M_TYPE2` | 0x08 | 19 cells, signed | 38 bytes (int16) |
+
+All fingers must carry the same sensor type.
+
+## Firmware 4
+
+- Positions are 0.01° per count on every model.
+- The version reply is longer (136 bytes). The table of module versions in it is
+  read and ignored.
+- With the 6-axis sensors, the contact points of all fingers (6 bytes each) follow
+  the sensor values of all fingers. DGSDK 3.0.0 reads the same. The length of the
+  reply tells whether they are there.
+- If the length fits neither, the fingertip data is skipped with a warning. Motor
+  data, GPIO and the error code are still valid, because GPIO and the error code
+  are read from the end of the reply.
+- Contact points (`fingertip_position`) are 3 x int16 in µm. They stay 0 until
+  `SetContactMode(true)`, which must be repeated after every `Connect()`.
 
 ## Usage
 
@@ -61,6 +80,9 @@ comm.SetGPIO(true, false, false);
 // Set F/T sensor offset (zero calibration)
 comm.SetFTSensorOffset();
 
+// Contact points of the 6-axis fingertips (firmware >= 4)
+comm.SetContactMode(true);
+
 comm.Disconnect();
 ```
 
@@ -86,7 +108,7 @@ target_link_libraries(your_target
 | Offset | Size | Description |
 |--------|------|-------------|
 | 0 | 1 | Motor ID |
-| 1-2 | 2 | Position (0.1°) |
+| 1-2 | 2 | Position (0.1°; 0.01° on S models and on firmware ≥ 4) |
 | 3-4 | 2 | Current (mA) |
 | 5-6 | 2 | Temperature (0.1°C) |
 | 7 | 1 | Velocity (1 RPM) |
@@ -108,6 +130,19 @@ target_link_libraries(your_target
 
 ### Tactile S Data (36 bytes/finger)
 - 3x6 grid, 2 bytes per cell (uint16)
+
+### Tactile M High Data (192 bytes/finger)
+- 8x12 grid, 2 bytes per cell (uint16, 12 bit)
+
+### Tactile M 3D Data (159 bytes/finger)
+- Total force x, y, z in 0.1 N, then x, y, z of 52 cells in 0.02 N
+- 1 byte each; x and y signed, z unsigned
+
+### Tactile M Type 2 Data (38 bytes/finger)
+- 19 cells, 2 bytes per cell (int16)
+
+### Error Code (2 bytes, firmware ≥ 3)
+- 0 = OK, 400 + N = module N. Returned as `error_code`.
 
 ### GPIO Data (4 bytes)
 - Output 1-3, Input 1

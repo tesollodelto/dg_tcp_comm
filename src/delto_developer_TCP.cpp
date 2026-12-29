@@ -46,6 +46,10 @@ namespace DeltoTCP {
 // Helper Functions
 // ============================================================================
 
+namespace {
+constexpr int CONTACT_SIZE = 6;  // int16 x,y,z
+}  // namespace
+
 int Communication::GetMotorCount(uint16_t model) {
   switch (model) {
     case static_cast<uint16_t>(ModelType::DG1F):
@@ -119,6 +123,9 @@ int Communication::GetSensorBytesPerFinger() const {
     case SensorType::FT_4AXIS:  return 12;
     case SensorType::TACTILE_M: return 15;
     case SensorType::TACTILE_S: return 36;
+    case SensorType::TACTILE_M_HIGH:  return 192;
+    case SensorType::TACTILE_M_3D:    return 159;
+    case SensorType::TACTILE_M_TYPE2: return 38;
     default:                    return 0;
   }
 }
@@ -127,8 +134,20 @@ int Communication::GetSensorFingerCount() const {
   return finger_count_;
 }
 
+int Communication::TailLength() const {
+  if (!SupportsExtendedFeatures()) {
+    return 0;
+  }
+  return (io_ ? GPIO_SIZE : 0) + (FirmwareMajor() >= 3 ? ERROR_SIZE : 0);
+}
+
 int Communication::CalculateExpectedResponseLength() {
   int length = static_cast<int>(HEADER_SIZE) + motor_count_ * byte_per_motor_;
+
+  if (FirmwareMajor() >= 4) {
+    // The fingertip section varies in length; ParseFingertips() checks it.
+    return length + TailLength();
+  }
 
   if (SupportsExtendedFeatures()) {
     if (fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
@@ -465,9 +484,9 @@ void Communication::Connect() {
     // Validate before subtracting: length 0 would underflow to 65534, and
     // any length below 7 leaves the model/firmware reads below out of bounds.
     constexpr uint16_t MIN_VERSION_RESP_LENGTH = 7;
-    // Firmware 4 returns 136 bytes, including extended device metadata.
+    // Firmware 4 adds a table of module versions: 136 bytes.
     // Consume the entire declared frame so none leaks into the first data reply.
-    constexpr uint16_t MAX_VERSION_RESP_LENGTH = MAX_RESPONSE_LENGTH;
+    constexpr uint16_t MAX_VERSION_RESP_LENGTH = MAX_VERSION_LENGTH;
     if (resp_length < MIN_VERSION_RESP_LENGTH ||
         resp_length > MAX_VERSION_RESP_LENGTH) {
       Disconnect();
@@ -558,6 +577,7 @@ void Communication::Connect() {
   }
 
   expected_response_length_ = CalculateExpectedResponseLength();
+  reported_section_ = -1;
 
   std::cout << "Connected to Delto Gripper (Model: " << ModelToString(actual_model_)
             << ", Motors: " << motor_count_ << ")" << std::endl;
@@ -704,65 +724,109 @@ DeltoReceivedData Communication::GetData() {
     }
   }
 
-  // Parse sensor data
-  if (SupportsExtendedFeatures() && fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
-    size_t sensor_base = HEADER_SIZE + motor_count_ * byte_per_motor_;
-    int bytes_per_finger = GetSensorBytesPerFinger();
+  // Fingertip section, then GPIO and error code. Firmware 4 may put more into
+  // the fingertip section than was asked for, so measure it from the end.
+  int offset = static_cast<int>(HEADER_SIZE) + motor_count_ * byte_per_motor_;
+  int section_bytes = expected_response_length_ - offset;
+  if (FirmwareMajor() >= 4) {
+    section_bytes = static_cast<int>(response.size()) - offset - TailLength();
+  } else if (SupportsExtendedFeatures() && io_) {
+    section_bytes -= GPIO_SIZE;
+  }
+  ParseFingertips(response, offset, section_bytes, received_data);
+  offset += section_bytes;
 
+  if (SupportsExtendedFeatures() && io_) {
+    received_data.gpio.assign(GPIO_SIZE, false);
+    for (int i = 0; i < GPIO_SIZE; i++) {
+      received_data.gpio[i] = (response[offset + i] != 0);
+    }
+    offset += GPIO_SIZE;
+  }
+
+  // Error code (firmware >= 3.0, requested via MODULE_ERROR): a 2-byte
+  // big-endian decimal, 400 + error number; 0 = OK.
+  if (SupportsExtendedFeatures() && FirmwareMajor() >= 3 &&
+      static_cast<int>(response.size()) >= offset + ERROR_SIZE) {
+    received_data.error_code =
+        static_cast<uint16_t>(CombineMsg(response[offset], response[offset + 1]));
+    if (received_data.error_code != 0) {
+      std::cerr << "[Error] error code : " << received_data.error_code << std::endl;
+    }
+  }
+
+  return received_data;
+}
+
+void Communication::ParseFingertips(const std::vector<uint8_t>& response, int base,
+                                    int section_bytes, DeltoReceivedData& out) {
+  if (!SupportsExtendedFeatures() || !fingertip_sensor_) {
+    return;
+  }
+
+  // First the values of all fingers. Firmware 4 adds a contact point per finger
+  // to those of the 6-axis sensors. The length of the section tells if it did.
+  const int sensor_bytes = GetSensorBytesPerFinger();
+  const int contact_offset = finger_count_ * sensor_bytes;
+  const bool has_contacts = section_bytes == contact_offset + finger_count_ * CONTACT_SIZE;
+  const bool known = has_contacts || section_bytes == contact_offset;
+  if (section_bytes != reported_section_) {
+    reported_section_ = section_bytes;
+    if (!known) {
+      std::cerr << "WARNING: fingertip section of " << section_bytes << " bytes does not fit "
+                << "sensor type " << static_cast<int>(sensor_type_) << " on " << finger_count_
+                << " fingers. Fingertip data is skipped." << std::endl;
+    }
+  }
+  if (!known) {
+    return;
+  }
+
+  const uint8_t* section = response.data() + base;
+  const auto value = [&](int offset) { return CombineMsg(section[offset], section[offset + 1]); };
+
+  for (int finger = 0; finger < finger_count_; finger++) {
+    const int at = finger * sensor_bytes;
     switch (sensor_type_) {
       case SensorType::FT_6AXIS:
       case SensorType::FT_3AXIS:
-      case SensorType::FT_4AXIS: {
-        received_data.fingertip_sensor.resize(finger_count_ * 6);
-        for (int finger = 0; finger < finger_count_; finger++) {
-          for (int axis = 0; axis < 6; axis++) {
-            size_t offset = sensor_base + finger * bytes_per_finger + axis * 2;
-            int16_t raw_value = CombineMsg(response[offset], response[offset + 1]);
-            
-            // 0.1N to N for force, 1 mNm to Nm for torque
-            if (axis < 3) {
-              received_data.fingertip_sensor[finger * 6 + axis] = raw_value * 0.1;
-            } else {
-              received_data.fingertip_sensor[finger * 6 + axis] = raw_value * 0.001;
-            }
-          }
-        }
-        // Extended section: int16 x,y,z per finger after the F/T block.
-        if (GetFingertipTrailerBytes() > 0) {
-          const size_t trailer_base =
-              sensor_base + static_cast<size_t>(bytes_per_finger) * finger_count_;
-          received_data.fingertip_position.resize(finger_count_ * 3);
-          for (int finger = 0; finger < finger_count_; finger++) {
-            for (int axis = 0; axis < 3; axis++) {
-              size_t offset = trailer_base + finger * 6 + axis * 2;
-              int16_t raw_value = CombineMsg(response[offset], response[offset + 1]);
-              received_data.fingertip_position[finger * 3 + axis] = raw_value;
-            }
-          }
+      case SensorType::FT_4AXIS:
+        // 0.1N to N for force, 1 mNm to Nm for torque
+        for (int axis = 0; axis < 6; axis++) {
+          out.fingertip_sensor.push_back(value(at + 2 * axis) * (axis < 3 ? 0.1 : 0.001));
         }
         break;
-      }
-      case SensorType::TACTILE_M: {
-        for (int finger = 0; finger < finger_count_; finger++) {
-          std::vector<uint8_t> cells(15);
-          size_t offset = sensor_base + finger * bytes_per_finger;
-          for (int j = 0; j < 15; j++) {
-            cells[j] = response[offset + j];
-          }
-          received_data.tactile_m.push_back(std::move(cells));
+      case SensorType::TACTILE_M:
+        out.tactile_m.emplace_back(section + at, section + at + 15);
+        break;
+      case SensorType::TACTILE_S:
+      case SensorType::TACTILE_M_HIGH: {
+        std::vector<uint16_t> cells(sensor_type_ == SensorType::TACTILE_S ? 18 : 96);
+        for (std::size_t i = 0; i < cells.size(); i++) {
+          cells[i] = static_cast<uint16_t>(value(at + 2 * static_cast<int>(i)));
         }
+        auto& all = sensor_type_ == SensorType::TACTILE_S ? out.tactile_s : out.tactile_m_high;
+        all.push_back(std::move(cells));
         break;
       }
-      case SensorType::TACTILE_S: {
-        for (int finger = 0; finger < finger_count_; finger++) {
-          std::vector<uint16_t> cells(18);
-          size_t offset = sensor_base + finger * bytes_per_finger;
-          for (int j = 0; j < 18; j++) {
-            cells[j] = (static_cast<uint16_t>(response[offset + j * 2]) << 8) |
-                        response[offset + j * 2 + 1];
-          }
-          received_data.tactile_s.push_back(std::move(cells));
+      case SensorType::TACTILE_M_3D: {
+        // Total force in 0.1 N, cells in 0.02 N. The normal force z is unsigned.
+        std::vector<float> forces(159);
+        for (int i = 0; i < 159; i++) {
+          const uint8_t raw = section[at + i];
+          const float counts = i % 3 == 2 ? static_cast<float>(raw)
+                                          : static_cast<float>(ConvertByte(raw));
+          forces[i] = counts * (i < 3 ? 0.1f : 0.02f);
         }
+        out.tactile_m_3d.push_back(std::move(forces));
+        break;
+      }
+      case SensorType::TACTILE_M_TYPE2: {
+        std::vector<int16_t> cells(19);
+        for (int i = 0; i < 19; i++) {
+          cells[i] = value(at + 2 * i);
+        }
+        out.tactile_m_type2.push_back(std::move(cells));
         break;
       }
       default:
@@ -770,45 +834,9 @@ DeltoReceivedData Communication::GetData() {
     }
   }
 
-  // Parse GPIO data
-  if (SupportsExtendedFeatures() && io_) {
-    size_t gpio_base = HEADER_SIZE + motor_count_ * byte_per_motor_;
-    if (fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
-      gpio_base += GetSensorBytesPerFinger() * GetSensorFingerCount();
-      gpio_base += GetFingertipTrailerBytes();
-    }
-
-    received_data.gpio.resize(4);
-    for (int i = 0; i < 4; i++) {
-      received_data.gpio[i] = (response[gpio_base + i] != 0);
-    }
+  for (int i = 0; i < 3 * finger_count_ && has_contacts; i++) {
+    out.fingertip_position.push_back(value(contact_offset + 2 * i));
   }
-
-  // Parse error code (firmware >= 3.0, requested via MODULE_ERROR): a 2-byte
-  // big-endian decimal appended after all requested sections.
-  // 400 + error number; 0 = OK.
-  if (SupportsExtendedFeatures() && firmware_version_.size() >= 2 &&
-      firmware_version_[0] >= 3) {
-    size_t error_base = HEADER_SIZE + motor_count_ * byte_per_motor_;
-    if (fingertip_sensor_ && sensor_type_ != SensorType::NONE) {
-      error_base += GetSensorBytesPerFinger() * GetSensorFingerCount();
-      error_base += GetFingertipTrailerBytes();
-    }
-    if (io_) {
-      error_base += GPIO_SIZE;
-    }
-
-    if (response.size() >= error_base + 2) {
-      const uint16_t error_code =
-          (static_cast<uint16_t>(response[error_base]) << 8) |
-          response[error_base + 1];
-      if (error_code != 0) {
-        std::cerr << "[Error] error code : " << error_code << std::endl;
-      }
-    }
-  }
-
-  return received_data;
 }
 
 void Communication::SendDuty(std::vector<int>& duty) {
@@ -875,6 +903,28 @@ void Communication::SetFTSensorOffset() {
 
   if (!SendAll(request, 3)) {
     std::cerr << "Error sending F/T sensor offset command" << std::endl;
+  }
+}
+
+void Communication::SetContactMode(bool enabled, const std::array<int16_t, 5>& threshold,
+                                   const std::array<int16_t, 5>& lpf_alpha) {
+  if (FirmwareMajor() < 4) {
+    std::cerr << "Contact mode needs firmware 4 or later" << std::endl;
+    return;
+  }
+
+  std::vector<uint8_t> request = {0x00, 0x18, SET_CONTACT_MODE_CMD,
+                                  static_cast<uint8_t>(enabled ? 0x01 : 0x00)};
+  for (const auto& values : {threshold, lpf_alpha}) {
+    for (int16_t v : values) {
+      request.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+      request.push_back(static_cast<uint8_t>(v & 0xFF));
+    }
+  }
+
+  if (!SendAll(request.data(), request.size())) {
+    std::cerr << "Error sending contact mode command" << std::endl;
+    return;
   }
 }
 
