@@ -48,6 +48,10 @@ namespace DeltoTCP {
 
 namespace {
 constexpr int CONTACT_SIZE = 6;  // int16 x,y,z
+
+std::string VersionString(uint16_t version) {
+  return std::to_string(version >> 8) + "." + std::to_string(version & 0xFF);
+}
 }  // namespace
 
 int Communication::GetMotorCount(uint16_t model) {
@@ -484,7 +488,7 @@ void Communication::Connect() {
     // Validate before subtracting: length 0 would underflow to 65534, and
     // any length below 7 leaves the model/firmware reads below out of bounds.
     constexpr uint16_t MIN_VERSION_RESP_LENGTH = 7;
-    // Firmware 4 adds a table of module versions: 136 bytes.
+    // Firmware 4 adds a list of modules: 136 bytes.
     // Consume the entire declared frame so none leaks into the first data reply.
     constexpr uint16_t MAX_VERSION_RESP_LENGTH = MAX_VERSION_LENGTH;
     if (resp_length < MIN_VERSION_RESP_LENGTH ||
@@ -521,6 +525,27 @@ void Communication::Connect() {
           static_cast<uint8_t>((1 << finger_count_) - 1) : 0x00;
     }
 
+    // The list starts two bytes after the mask: all application versions, then
+    // all bootloader versions, then all types. Entries without a module are 0.
+    modules_.clear();
+    if (resp_length == MODULE_LIST_LENGTH) {
+      const uint8_t* app = payload.data() + 9;
+      const uint8_t* boot = app + 2 * MAX_MODULES;
+      const uint8_t* type = boot + 2 * MAX_MODULES;
+      std::size_t listed = 0;
+      for (std::size_t i = 0; i < MAX_MODULES; ++i) {
+        ModuleInfo module;
+        module.app_version = static_cast<uint16_t>(CombineMsg(app[2 * i], app[2 * i + 1]));
+        module.boot_version = static_cast<uint16_t>(CombineMsg(boot[2 * i], boot[2 * i + 1]));
+        module.type = type[i];
+        modules_.push_back(module);
+        if (module.app_version != 0 || module.boot_version != 0 || module.type != 0) {
+          listed = i + 1;
+        }
+      }
+      modules_.resize(listed);
+    }
+
     std::cout << "========================================" << std::endl;
     std::cout << "Device Info:" << std::endl;
     std::cout << "  Firmware Version: "
@@ -544,6 +569,28 @@ void Communication::Connect() {
         if (i > 0) std::cout << " ";
       }
       std::cout << std::endl;
+    }
+
+    if (resp_length == MODULE_LIST_LENGTH && modules_.empty()) {
+      std::cout << "  Modules:          not listed by the gripper" << std::endl;
+    }
+    // One line for all neighbours that are the same
+    for (std::size_t first = 0, next; first < modules_.size(); first = next) {
+      const ModuleInfo& module = modules_[first];
+      for (next = first + 1; next < modules_.size(); ++next) {
+        if (modules_[next].app_version != module.app_version ||
+            modules_[next].boot_version != module.boot_version ||
+            modules_[next].type != module.type) {
+          break;
+        }
+      }
+      std::cout << (first == 0 ? "  Modules:          " : "                    ") << first + 1;
+      if (next > first + 1) {
+        std::cout << "-" << next;
+      }
+      std::cout << ": app " << VersionString(module.app_version) << ", boot "
+                << VersionString(module.boot_version) << ", type 0x" << std::hex
+                << static_cast<int>(module.type) << std::dec << std::endl;
     }
 
     if (model_ != actual_model_) {

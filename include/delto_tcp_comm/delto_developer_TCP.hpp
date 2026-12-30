@@ -112,6 +112,13 @@ struct DeltoReceivedData {
   uint16_t error_code = 0;  // 0 = OK, 400 + N = module N (firmware >= 3)
 };
 
+// A motor or fingertip module as firmware 4 lists it in the version reply.
+struct ModuleInfo {
+  uint16_t app_version = 0;   // major << 8 | minor
+  uint16_t boot_version = 0;  // major << 8 | minor
+  uint8_t type = 0;           // as sent; fingertips: 0x20 + SensorType
+};
+
 // ============================================================================
 // Communication Class
 // ============================================================================
@@ -145,6 +152,9 @@ class Communication {
 
   // Version info
   std::vector<uint8_t> GetFirmwareVersion();
+  // Module N is at index N - 1: the motors, then the fingertips. Empty before
+  // firmware 4 and if the gripper leaves the list blank.
+  const std::vector<ModuleInfo>& GetModules() const { return modules_; }
 
   // Model info
   uint16_t GetActualModel() const { return actual_model_; }
@@ -181,6 +191,7 @@ class Communication {
   // Network (POSIX socket)
   int sockfd_;
   std::vector<uint8_t> firmware_version_;
+  std::vector<ModuleInfo> modules_;
 
   // Model-specific parameters
   const int motor_count_;
@@ -203,6 +214,10 @@ class Communication {
   // High sensors sends 1129 bytes of data.
   static constexpr std::size_t MAX_VERSION_LENGTH = 1024;
   static constexpr std::size_t MAX_RESPONSE_LENGTH = 2048;
+
+  // Version reply with a list of modules (firmware 4)
+  static constexpr std::size_t MODULE_LIST_LENGTH = 136;
+  static constexpr std::size_t MAX_MODULES = 25;
 
   // 0.1 deg to radian: 0.1 * (pi/180) = pi/1800
   // S Model 0.01 deg to radian 0.01 * (pi/180) = pi/18000

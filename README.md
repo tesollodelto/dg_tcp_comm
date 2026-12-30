@@ -43,8 +43,10 @@ All fingers must carry the same sensor type.
 
 - Positions keep their units: 0.1° per count, 0.01° on the S models. DGSDK 3.0.0
   reads them the same way.
-- The version reply is longer (136 bytes). The table of module versions in it is
-  read and ignored.
+- The version reply is longer (136 bytes): it also lists the modules, first the
+  motors, then the fingertips, with application version, bootloader version and
+  type. `Connect()` prints them and `GetModules()` returns them. Some grippers
+  leave the list blank.
 - With the 6-axis sensors, the contact points of all fingers (6 bytes each) follow
   the sensor values of all fingers. DGSDK 3.0.0 reads the same. The length of the
   reply tells whether they are there.
