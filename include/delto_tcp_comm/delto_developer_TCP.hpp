@@ -95,7 +95,7 @@ enum class SensorType : uint8_t {
 // ============================================================================
 struct DeltoReceivedData {
   std::vector<double> joint;             // radian
-  std::vector<double> current;           // A
+  std::vector<double> current;           // mA
   std::vector<double> temperature;       // Celsius
   std::vector<double> velocity;          // rad/s
   std::vector<bool> gpio;                // GPIO states (4 elements)
@@ -219,11 +219,6 @@ class Communication {
   static constexpr std::size_t MODULE_LIST_LENGTH = 136;
   static constexpr std::size_t MAX_MODULES = 25;
 
-  // 0.1 deg to radian: 0.1 * (pi/180) = pi/1800
-  // S Model 0.01 deg to radian 0.01 * (pi/180) = pi/18000
-  static constexpr double POSITION_SCALE = (M_PI / 1800.0);
-  static constexpr double POSITION_SCALE_S = (M_PI / 18000.0);
-  
   // mA to mA (no scaling, but keep for clarity and future adjustments)
   static constexpr double CURRENT_SCALE = 1.0;
 
